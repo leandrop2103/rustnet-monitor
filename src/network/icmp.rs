@@ -38,8 +38,9 @@ pub fn ping_ipv4(target: Ipv4Addr, timeout: Duration) -> PingResult {
     let ip_addr = u32::from_ne_bytes(ip_octets);
 
     let send_data = b"RustNetMonitorEchoPayload32Bytes";
-    let reply_buf_len = (size_of::<ICMP_ECHO_REPLY>() + send_data.len() + 32) as u32;
-    let mut reply_buf = vec![0u8; reply_buf_len as usize];
+    let min_reply_len = size_of::<ICMP_ECHO_REPLY>() + send_data.len() + 32;
+    let mut reply_buf = vec![0u64; min_reply_len.div_ceil(size_of::<u64>())];
+    let reply_buf_len = (reply_buf.len() * size_of::<u64>()) as u32;
 
     let timeout_ms = timeout.as_millis().min(u32::MAX as u128) as u32;
 
@@ -56,12 +57,17 @@ pub fn ping_ipv4(target: Ipv4Addr, timeout: Duration) -> PingResult {
         )
     };
 
+    // Captura GetLastError antes de fechar o handle para não sobrescrever o código de erro Win32
+    let last_err = if replies == 0 {
+        unsafe { GetLastError() }
+    } else {
+        0
+    };
     unsafe { IcmpCloseHandle(handle) };
 
     if replies == 0 {
-        let err = unsafe { GetLastError() };
         // 11010 = IP_REQ_TIMED_OUT
-        if err == 11010 {
+        if last_err == 11010 {
             return PingResult {
                 target_ip: target,
                 rtt_ms: timeout_ms as f64,
@@ -73,12 +79,12 @@ pub fn ping_ipv4(target: Ipv4Addr, timeout: Duration) -> PingResult {
                 target_ip: target,
                 rtt_ms: 0.0,
                 status: PingStatus::Error,
-                error_message: Some(format!("Erro no envio ICMP (código: {})", err)),
+                error_message: Some(format!("Erro no envio ICMP (código: {})", last_err)),
             };
         }
     }
 
-    let reply = unsafe { &*(reply_buf.as_ptr() as *const ICMP_ECHO_REPLY) };
+    let reply = unsafe { std::ptr::read_unaligned(reply_buf.as_ptr() as *const ICMP_ECHO_REPLY) };
 
     // Status 0 = IP_SUCCESS
     if reply.Status == 0 {

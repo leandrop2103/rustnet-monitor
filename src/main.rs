@@ -236,11 +236,16 @@ fn render_monitor_table(
 fn persist_updates(db_handle: &Option<DatabaseHandle>, updates: &[PingUpdate]) {
     if let Some(db) = db_handle {
         for update in updates {
-            let addr = update
-                .stats
-                .resolved_ip
-                .map(|ip| ip.to_string())
-                .unwrap_or_else(|| update.stats.target_str.clone());
+            let addr = if update.stats.target_str.eq_ignore_ascii_case("auto") {
+                update
+                    .stats
+                    .resolved_ip
+                    .filter(|ip| !ip.is_unspecified())
+                    .map(|ip| ip.to_string())
+                    .unwrap_or_else(|| "auto".to_string())
+            } else {
+                update.stats.target_str.clone()
+            };
 
             db.record_sample(
                 update.host_name.clone(),

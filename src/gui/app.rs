@@ -1,10 +1,10 @@
 use eframe::egui::{self, Color32, RichText};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,13 +18,44 @@ use crate::gui::settings::{SettingsState, render_settings};
 use crate::gui::tools::{ToolsState, render_tools};
 use crate::i18n::Language;
 use crate::network::alerts::AlertManager;
+use crate::network::detector::inspect_network;
 use crate::network::icmp::PingStatus;
 use crate::network::pinger::{PingUpdate, PingerCommand, PingerService};
 use crate::network::stats::HostStats;
-use crate::network::types::NetworkDiagnostic;
+use crate::network::types::{NetworkDiagnostic, OperStatus};
 use crate::network::wan::WanInfo;
 use crate::network::wifi::WifiInfo;
 use crate::updater::{RemoteVersionInfo, UpdateStatus};
+
+/// Extrai o endereço IPv4 do gateway padrão a partir do diagnóstico de rede.
+fn extract_gateway_ipv4(diagnostic: &NetworkDiagnostic) -> Option<Ipv4Addr> {
+    diagnostic
+        .default_route_ipv4
+        .as_ref()
+        .and_then(|r| Ipv4Addr::from_str(&r.next_hop).ok())
+        .or_else(|| {
+            diagnostic
+                .active_physical_interface
+                .as_ref()
+                .and_then(|iface| iface.gateway_addresses.first())
+                .and_then(|gw| Ipv4Addr::from_str(gw).ok())
+        })
+}
+
+/// Retorna o identificador canônico do host para persistência no SQLite,
+/// evitando criar um host fantasma `"0.0.0.0"` em falhas de DNS ou fragmentar
+/// hosts com DNS round-robin.
+fn canonical_host_address(stats: &HostStats) -> String {
+    if stats.target_str.eq_ignore_ascii_case("auto") {
+        stats
+            .resolved_ip
+            .filter(|ip| !ip.is_unspecified())
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|| "auto".to_string())
+    } else {
+        stats.target_str.clone()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
@@ -42,13 +73,15 @@ pub struct RustNetApp {
     diagnostic: NetworkDiagnostic,
     active_tab: ActiveTab,
     stats_list: Vec<HostStats>,
-    history_points: HashMap<String, Vec<(f64, f64)>>, // Host -> [(segundos_decorridos, rtt_ms)]
+    history_points: HashMap<String, VecDeque<(f64, f64)>>, // Host -> [(segundos_decorridos, rtt_ms)]
     active_hosts_in_chart: HashMap<String, bool>,
     start_time: Instant,
     last_update_time: Option<Instant>,
     rx_updates: Option<Receiver<PingUpdate>>,
+    rx_diag_updates: Option<Receiver<NetworkDiagnostic>>,
     tx_pinger_cmd: Option<Sender<PingerCommand>>,
     stop_signal: Option<Arc<AtomicBool>>,
+    request_exit: Arc<AtomicBool>,
     db_handle: Option<DatabaseHandle>,
     history_state: HistoryState,
     events_state: EventsState,
@@ -70,17 +103,7 @@ impl RustNetApp {
         diagnostic: NetworkDiagnostic,
         db_handle: Option<DatabaseHandle>,
     ) -> Self {
-        let detected_gateway = diagnostic
-            .default_route_ipv4
-            .as_ref()
-            .and_then(|r| Ipv4Addr::from_str(&r.next_hop).ok())
-            .or_else(|| {
-                diagnostic
-                    .active_physical_interface
-                    .as_ref()
-                    .and_then(|iface| iface.gateway_addresses.first())
-                    .and_then(|gw| Ipv4Addr::from_str(gw).ok())
-            });
+        let detected_gateway = extract_gateway_ipv4(&diagnostic);
 
         let pinger = PingerService::new(config.clone(), detected_gateway);
         let initial_stats = pinger.current_stats();
@@ -89,7 +112,7 @@ impl RustNetApp {
         let mut history_points = HashMap::new();
         let mut active_hosts_in_chart = HashMap::new();
         for stat in &initial_stats {
-            history_points.insert(stat.name.clone(), Vec::new());
+            history_points.insert(stat.name.clone(), VecDeque::with_capacity(300));
             active_hosts_in_chart.insert(stat.name.clone(), true);
         }
 
@@ -98,11 +121,12 @@ impl RustNetApp {
         let wan_info = Arc::new(Mutex::new(None));
         let wifi_info = Arc::new(Mutex::new(None));
         let alert_manager = AlertManager::new(config.general.sound_alerts);
+        let request_exit = Arc::new(AtomicBool::new(false));
 
         // Inicia verificação assíncrona de atualização no GitHub em background
         crate::updater::spawn_update_check(available_update.clone(), update_status.clone());
 
-        // Inicia consulta assíncrona de Wi-Fi e WAN/CGNAT em background
+        // Inicia consulta assíncrona inicial de Wi-Fi e WAN/CGNAT + monitor periódico de rede
         let wan_clone = wan_info.clone();
         let wifi_clone = wifi_info.clone();
         let local_ip = diagnostic
@@ -123,6 +147,47 @@ impl RustNetApp {
             }
         });
 
+        let (tx_diag, rx_diag) = channel::<NetworkDiagnostic>();
+        let diag_stop = stop_signal.clone();
+        let diag_wifi_clone = wifi_info.clone();
+        let diag_wan_clone = wan_info.clone();
+        std::thread::spawn(move || {
+            let mut last_ip = local_ip;
+            while !diag_stop.load(Ordering::Relaxed) {
+                for _ in 0..100 {
+                    if diag_stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+
+                if let Ok(new_diag) = inspect_network() {
+                    let new_ip = new_diag
+                        .active_physical_interface
+                        .as_ref()
+                        .and_then(|i| i.ipv4_addresses.first())
+                        .and_then(|ip_str| Ipv4Addr::from_str(ip_str).ok());
+
+                    let wifi = crate::network::wifi::query_wifi_telemetry();
+                    if let Ok(mut guard) = diag_wifi_clone.lock() {
+                        *guard = wifi;
+                    }
+
+                    if new_ip != last_ip {
+                        last_ip = new_ip;
+                        let wan = crate::network::wan::query_wan_info(new_ip);
+                        if let Ok(mut guard) = diag_wan_clone.lock() {
+                            *guard = Some(wan);
+                        }
+                    }
+
+                    if tx_diag.send(new_diag).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
         Self {
             config,
             config_path,
@@ -134,8 +199,10 @@ impl RustNetApp {
             start_time: Instant::now(),
             last_update_time: None,
             rx_updates: Some(rx),
+            rx_diag_updates: Some(rx_diag),
             tx_pinger_cmd: Some(tx_cmd),
             stop_signal: Some(stop_signal),
+            request_exit,
             db_handle,
             history_state: HistoryState::default(),
             events_state: EventsState::default(),
@@ -220,6 +287,104 @@ impl eframe::App for RustNetApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
+        // 0. Encerramento gracioso solicitado pelo auto-updater (permite executar `Drop`)
+        if self.request_exit.load(Ordering::Acquire) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+
+        // 0.1 Atualiza diagnóstico de rede, gateway dinâmico e eventos de conectividade em runtime
+        if let Some(ref rx_diag) = self.rx_diag_updates {
+            while let Ok(new_diag) = rx_diag.try_recv() {
+                let old_iface = self.diagnostic.active_physical_interface.as_ref();
+                let new_iface = new_diag.active_physical_interface.as_ref();
+                let old_gw = extract_gateway_ipv4(&self.diagnostic);
+                let new_gw = extract_gateway_ipv4(&new_diag);
+
+                if let Some(ref db) = self.db_handle {
+                    match (old_iface, new_iface) {
+                        (Some(old), None) => {
+                            db.record_event(
+                                old.friendly_name.clone(),
+                                old.if_type.to_string(),
+                                "DISCONNECTED".to_string(),
+                                Some("Interface física ativa desconectada".to_string()),
+                            );
+                        }
+                        (None, Some(new)) => {
+                            db.record_event(
+                                new.friendly_name.clone(),
+                                new.if_type.to_string(),
+                                "LINK_UP".to_string(),
+                                Some(format!(
+                                    "Link Speed: {}, IPv4: {}",
+                                    new.formatted_speed(),
+                                    new.ipv4_addresses.join(", ")
+                                )),
+                            );
+                        }
+                        (Some(old), Some(new)) => {
+                            if old.oper_status != new.oper_status {
+                                let ev = if new.oper_status == OperStatus::Up {
+                                    "LINK_UP"
+                                } else {
+                                    "LINK_DOWN"
+                                };
+                                db.record_event(
+                                    new.friendly_name.clone(),
+                                    new.if_type.to_string(),
+                                    ev.to_string(),
+                                    Some(format!("{} -> {}", old.oper_status, new.oper_status)),
+                                );
+                            }
+                            if old.ipv4_addresses != new.ipv4_addresses {
+                                db.record_event(
+                                    new.friendly_name.clone(),
+                                    new.if_type.to_string(),
+                                    "IP_CHANGED".to_string(),
+                                    Some(format!(
+                                        "{} -> {}",
+                                        old.ipv4_addresses.join(", "),
+                                        new.ipv4_addresses.join(", ")
+                                    )),
+                                );
+                            }
+                        }
+                        (None, None) => {}
+                    }
+
+                    if old_gw != new_gw {
+                        let iface_name = new_iface
+                            .or(old_iface)
+                            .map(|i| i.friendly_name.clone())
+                            .unwrap_or_else(|| "Sistema".to_string());
+                        let iface_type = new_iface
+                            .or(old_iface)
+                            .map(|i| i.if_type.to_string())
+                            .unwrap_or_else(|| "Rede".to_string());
+                        db.record_event(
+                            iface_name,
+                            iface_type,
+                            "GATEWAY_CHANGED".to_string(),
+                            Some(format!(
+                                "{} -> {}",
+                                old_gw.map(|g| g.to_string()).unwrap_or_else(|| "-".to_string()),
+                                new_gw.map(|g| g.to_string()).unwrap_or_else(|| "-".to_string()),
+                            )),
+                        );
+                    }
+                }
+
+                if old_gw != new_gw
+                    && let Some(ref tx_cmd) = self.tx_pinger_cmd
+                {
+                    let _ = tx_cmd.send(PingerCommand::UpdateGateway(new_gw));
+                }
+
+                self.diagnostic = new_diag;
+            }
+        }
+
         // 1. Processa amostras assíncronas recebidas do pinger worker
         if let Some(ref rx) = self.rx_updates {
             while let Ok(update) = rx.try_recv() {
@@ -248,21 +413,17 @@ impl eframe::App for RustNetApp {
                     let points = self
                         .history_points
                         .entry(update.host_name.clone())
-                        .or_default();
-                    points.push((elapsed_secs, update.result.rtt_ms));
-                    // Mantém até 300 amostras na memória para o gráfico em tempo real
-                    if points.len() > 300 {
-                        points.remove(0);
+                        .or_insert_with(|| VecDeque::with_capacity(300));
+                    // Mantém até 300 amostras em buffer circular O(1)
+                    if points.len() >= 300 {
+                        points.pop_front();
                     }
+                    points.push_back((elapsed_secs, update.result.rtt_ms));
                 }
 
-                // Persiste amostra no SQLite via Database Worker
+                // Persiste amostra no SQLite via Database Worker com chave canônica do host
                 if let Some(ref db) = self.db_handle {
-                    let addr = update
-                        .stats
-                        .resolved_ip
-                        .map(|ip| ip.to_string())
-                        .unwrap_or_else(|| update.stats.target_str.clone());
+                    let addr = canonical_host_address(&update.stats);
 
                     db.record_sample(
                         update.host_name,
@@ -480,6 +641,7 @@ impl eframe::App for RustNetApp {
                     &self.config_path,
                     &self.available_update,
                     &self.update_status,
+                    &self.request_exit,
                     t,
                 );
 

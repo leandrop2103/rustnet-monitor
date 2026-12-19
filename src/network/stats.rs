@@ -121,7 +121,9 @@ impl HostStats {
         self.sent_packets += 1;
         self.last_status = result.status;
         self.last_error = result.error_message;
-        self.resolved_ip = Some(result.target_ip);
+        if !result.target_ip.is_unspecified() {
+            self.resolved_ip = Some(result.target_ip);
+        }
 
         match result.status {
             PingStatus::Success => {

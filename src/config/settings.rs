@@ -250,10 +250,18 @@ impl AppConfig {
         Ok(config)
     }
 
-    /// Salva a configuração atual no arquivo especificado em formato TOML.
+    /// Salva a configuração atual de forma atômica (arquivo temporário + rename).
     pub fn save<P: AsRef<Path>>(&self, path: P) -> Result<(), ConfigError> {
+        let path = path.as_ref();
         let content = toml::to_string_pretty(self)?;
-        fs::write(path, content)?;
+        let tmp_path = path.with_extension("toml.tmp");
+        fs::write(&tmp_path, content)?;
+        if let Err(e) = fs::rename(&tmp_path, path) {
+            // Fallback seguro caso o rename falhe em algum filesystem Windows específico
+            let write_res = fs::write(path, toml::to_string_pretty(self)?);
+            let _ = fs::remove_file(&tmp_path);
+            write_res.map_err(|_| ConfigError::Io(e))?;
+        }
         Ok(())
     }
 }

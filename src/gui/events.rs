@@ -51,7 +51,7 @@ pub fn render_events(ui: &mut Ui, state: &mut EventsState, db_path: &Path, t: &T
                     ui.label(RichText::new(t.events_col_details).strong());
                     ui.end_row();
 
-                    for event in state.cached_events.iter().rev() {
+                    for event in &state.cached_events {
                         ui.label(&event.timestamp);
 
                         let (badge_color, badge_text) = match event.event_type.as_str() {
@@ -82,7 +82,8 @@ fn query_network_events(conn: &Connection) -> Result<Vec<NetworkEventRecord>, ru
     let mut stmt = conn.prepare(
         "SELECT id, timestamp, interface_name, interface_type, event_type, details
          FROM network_events
-         ORDER BY id ASC",
+         ORDER BY id DESC
+         LIMIT 200",
     )?;
 
     let iter = stmt.query_map([], |row| {

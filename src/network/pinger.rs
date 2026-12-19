@@ -47,6 +47,7 @@ pub fn resolve_target(target_str: &str, dynamic_gateway: Option<Ipv4Addr>) -> Op
 pub enum PingerCommand {
     ResetStats,
     UpdateConfig(AppConfig),
+    UpdateGateway(Option<Ipv4Addr>),
 }
 
 /// Orquestrador de testes de conectividade periódicos em background.
@@ -100,29 +101,61 @@ impl PingerService {
         self.config = new_config;
     }
 
-    /// Executa uma única rodada de pings síncrona sobre todos os hosts ativos.
+    /// Executa uma rodada de pings em paralelo sobre todos os hosts ativos.
     pub fn probe_all(&mut self) -> Vec<PingUpdate> {
         let timeout = Duration::from_millis(self.config.monitoring.timeout_ms);
-        let mut updates = Vec::new();
+        let dyn_gw = self.dynamic_gateway;
 
-        for (cfg, stats) in self.hosts.iter_mut() {
-            let target_ip = if cfg.is_dynamic_gateway {
-                self.dynamic_gateway
-            } else {
-                resolve_target(&cfg.address, self.dynamic_gateway)
-            };
+        let results: Vec<PingResult> = thread::scope(|s| {
+            let handles: Vec<_> = self
+                .hosts
+                .iter()
+                .map(|(cfg, _)| {
+                    let is_gw = cfg.is_dynamic_gateway;
+                    let addr = cfg.address.clone();
+                    s.spawn(move || {
+                        let target_ip = if is_gw {
+                            dyn_gw
+                        } else {
+                            resolve_target(&addr, dyn_gw)
+                        };
 
-            let result = if let Some(ip) = target_ip {
-                ping_ipv4(ip, timeout)
-            } else {
-                PingResult {
-                    target_ip: Ipv4Addr::UNSPECIFIED,
-                    rtt_ms: 0.0,
-                    status: PingStatus::Error,
-                    error_message: Some(format!("Falha ao resolver endereço '{}'", cfg.address)),
-                }
-            };
+                        if let Some(ip) = target_ip {
+                            ping_ipv4(ip, timeout)
+                        } else {
+                            PingResult {
+                                target_ip: Ipv4Addr::UNSPECIFIED,
+                                rtt_ms: 0.0,
+                                status: PingStatus::Error,
+                                error_message: Some(format!(
+                                    "Falha ao resolver endereço '{}'",
+                                    addr
+                                )),
+                            }
+                        }
+                    })
+                })
+                .collect();
 
+            handles
+                .into_iter()
+                .zip(self.hosts.iter())
+                .map(|(h, (cfg, _))| {
+                    h.join().unwrap_or_else(|_| PingResult {
+                        target_ip: Ipv4Addr::UNSPECIFIED,
+                        rtt_ms: 0.0,
+                        status: PingStatus::Error,
+                        error_message: Some(format!(
+                            "Falha interna ao sondar host '{}'",
+                            cfg.address
+                        )),
+                    })
+                })
+                .collect()
+        });
+
+        let mut updates = Vec::with_capacity(self.hosts.len());
+        for ((cfg, stats), result) in self.hosts.iter_mut().zip(results) {
             stats.record_sample(result.clone());
 
             updates.push(PingUpdate {
@@ -151,6 +184,11 @@ impl PingerService {
                 info!("Pinger: atualizando lista de hosts e parâmetros a quente...");
                 *interval = Duration::from_secs(new_cfg.monitoring.interval_secs.max(1));
                 self.update_config(new_cfg);
+                true
+            }
+            PingerCommand::UpdateGateway(new_gw) => {
+                info!("Pinger: atualizando gateway padrão dinâmico para {:?}", new_gw);
+                self.dynamic_gateway = new_gw;
                 true
             }
         }

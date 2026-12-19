@@ -2,7 +2,7 @@
 start_with_windows = false
 minimize_to_tray = true
 sound_alerts = true
-theme = "system"
+theme = "dark"
 language = "pt-BR"
 log_level = "info"
 

@@ -3,11 +3,12 @@
 //! Executa rastreamento de rota e cálculo contínuo de latência e perda por salto (MTR)
 //! utilizando a API Win32 `IcmpSendEcho` com TTL incremental e `IP_OPTION_INFORMATION`.
 
+use std::collections::VecDeque;
 use std::mem::size_of;
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use windows_sys::Win32::Foundation::{GetLastError, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     ICMP_ECHO_REPLY, IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho,
 };
@@ -33,7 +34,7 @@ pub struct MtrHop {
     pub avg_ms: Option<f64>,
     pub min_ms: Option<f64>,
     pub max_ms: Option<f64>,
-    pub rtt_history: Vec<f64>,
+    pub rtt_history: VecDeque<f64>,
 }
 
 impl MtrHop {
@@ -48,7 +49,7 @@ impl MtrHop {
             avg_ms: None,
             min_ms: None,
             max_ms: None,
-            rtt_history: Vec::new(),
+            rtt_history: VecDeque::with_capacity(50),
         }
     }
 
@@ -61,10 +62,10 @@ impl MtrHop {
         if let Some(ms) = rtt {
             self.received += 1;
             self.last_ms = Some(ms);
-            self.rtt_history.push(ms);
-            if self.rtt_history.len() > 50 {
-                self.rtt_history.remove(0);
+            if self.rtt_history.len() >= 50 {
+                self.rtt_history.pop_front();
             }
+            self.rtt_history.push_back(ms);
 
             let sum: f64 = self.rtt_history.iter().sum();
             self.avg_ms = Some(sum / self.rtt_history.len() as f64);
@@ -102,8 +103,9 @@ pub fn probe_hop(target: Ipv4Addr, ttl: u8, timeout: Duration) -> (Option<Ipv4Ad
     let ip_addr = u32::from_ne_bytes(ip_octets);
 
     let send_data = b"RustNetMtrProbeHop32BytesDataPayload";
-    let reply_buf_len = (size_of::<ICMP_ECHO_REPLY>() + send_data.len() + 32) as u32;
-    let mut reply_buf = vec![0u8; reply_buf_len as usize];
+    let min_reply_len = size_of::<ICMP_ECHO_REPLY>() + send_data.len() + 32;
+    let mut reply_buf = vec![0u64; min_reply_len.div_ceil(size_of::<u64>())];
+    let reply_buf_len = (reply_buf.len() * size_of::<u64>()) as u32;
 
     let mut options = IpOptionInformation {
         ttl,
@@ -131,11 +133,10 @@ pub fn probe_hop(target: Ipv4Addr, ttl: u8, timeout: Duration) -> (Option<Ipv4Ad
     unsafe { IcmpCloseHandle(handle) };
 
     if replies == 0 {
-        let _ = unsafe { GetLastError() };
         return (None, None, false);
     }
 
-    let reply = unsafe { &*(reply_buf.as_ptr() as *const ICMP_ECHO_REPLY) };
+    let reply = unsafe { std::ptr::read_unaligned(reply_buf.as_ptr() as *const ICMP_ECHO_REPLY) };
 
     // Converte o endereço retornado do roteador (u32 em network byte order)
     let router_bytes = reply.Address.to_ne_bytes();

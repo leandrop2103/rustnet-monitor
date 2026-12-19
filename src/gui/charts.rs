@@ -1,7 +1,7 @@
 use crate::i18n::Translations;
 use eframe::egui::{self, Color32, RichText, Ui};
 use egui_plot::{Legend, Line, Plot, PlotPoints};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 /// Cores distintas para as linhas de cada host no gráfico
 const HOST_COLORS: &[Color32] = &[
@@ -15,7 +15,7 @@ const HOST_COLORS: &[Color32] = &[
 
 pub fn render_charts(
     ui: &mut Ui,
-    history_points: &HashMap<String, Vec<(f64, f64)>>,
+    history_points: &HashMap<String, VecDeque<(f64, f64)>>,
     active_hosts: &mut HashMap<String, bool>,
     t: &Translations,
 ) {

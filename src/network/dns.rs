@@ -3,6 +3,8 @@
 //! Envia requisições diretas RFC 1035 via UDP na porta 53 para medir
 //! o tempo de resposta (ms) e a saúde dos servidores DNS.
 
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
@@ -63,7 +65,7 @@ pub fn probe_dns_server(server_ip: Ipv4Addr, domain: &str, timeout: Duration) ->
         return (None, DnsStatus::Error("Falha ao configurar timeout".to_string()));
     }
 
-    let tx_id = 0x42A1;
+    let tx_id = RandomState::new().build_hasher().finish() as u16;
     let query_bytes = build_dns_query(domain, tx_id);
     let dest_addr = SocketAddr::new(server_ip.into(), 53);
 
@@ -80,12 +82,17 @@ pub fn probe_dns_server(server_ip: Ipv4Addr, domain: &str, timeout: Duration) ->
             }
             let elapsed = start.elapsed().as_secs_f64() * 1000.0;
             if len >= 12 {
-                // Valida Transaction ID retornado
+                // Valida Transaction ID retornado e bit QR == 1 (resposta)
                 let resp_id = u16::from_be_bytes([buf[0], buf[1]]);
                 let flags = u16::from_be_bytes([buf[2], buf[3]]);
+                let is_response = (flags & 0x8000) != 0;
                 let rcode = flags & 0x000F;
 
-                if resp_id == tx_id && rcode == 0 {
+                if !is_response || resp_id != tx_id {
+                    return (None, DnsStatus::Error("Resposta DNS inválida (ID/QR incorreto)".to_string()));
+                }
+
+                if rcode == 0 {
                     (Some(elapsed), DnsStatus::Ok)
                 } else if rcode == 3 {
                     (Some(elapsed), DnsStatus::Error("NXDOMAIN (Domínio não existe)".to_string()))

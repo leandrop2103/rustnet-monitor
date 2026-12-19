@@ -1,5 +1,6 @@
 use eframe::egui::{self, Color32, RichText, Ui};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use crate::config::settings::{AppConfig, HostConfig};
@@ -30,6 +31,7 @@ impl Default for SettingsState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_settings(
     ui: &mut Ui,
     config: &mut AppConfig,
@@ -37,6 +39,7 @@ pub fn render_settings(
     config_path: &Path,
     available_update: &Arc<Mutex<Option<RemoteVersionInfo>>>,
     update_status: &Arc<Mutex<UpdateStatus>>,
+    request_exit: &Arc<AtomicBool>,
     t: &Translations,
 ) {
     ui.heading(RichText::new(t.settings_title).strong());
@@ -513,11 +516,15 @@ pub fn render_settings(
                                 .clicked()
                             {
                                 let dl_url = info.download_url.clone();
+                                let expected_sha256 = info.expected_sha256.clone();
+                                let exit_clone = request_exit.clone();
                                 let status_cb_clone = update_status.clone();
                                 std::thread::spawn(move || {
                                     let status_inner = status_cb_clone.clone();
                                     let result = crate::updater::perform_auto_update(
                                         Some(dl_url),
+                                        expected_sha256,
+                                        exit_clone,
                                         move |st| {
                                             if let Ok(mut guard) = status_inner.lock() {
                                                 *guard = st;

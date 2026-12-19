@@ -107,7 +107,9 @@ type WlanFreeMemoryFunc = unsafe extern "system" fn(*mut c_void);
 #[allow(clippy::manual_c_str_literals)]
 pub fn query_wifi_telemetry() -> Option<WifiInfo> {
     use windows_sys::Win32::Foundation::FreeLibrary;
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
 
     struct LibraryGuard(*mut c_void);
     impl Drop for LibraryGuard {
@@ -121,10 +123,18 @@ pub fn query_wifi_telemetry() -> Option<WifiInfo> {
     }
 
     unsafe {
-        let dll_name = b"wlanapi.dll\0";
-        let module = LoadLibraryA(dll_name.as_ptr());
+        let dll_name: [u16; 12] = [
+            b'w' as u16, b'l' as u16, b'a' as u16, b'n' as u16,
+            b'a' as u16, b'p' as u16, b'i' as u16, b'.' as u16,
+            b'd' as u16, b'l' as u16, b'l' as u16, 0,
+        ];
+        let module = LoadLibraryExW(
+            dll_name.as_ptr(),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        );
         if module.is_null() {
-            debug!("wlanapi.dll não disponível no sistema.");
+            debug!("wlanapi.dll não disponível em System32.");
             return None;
         }
         let _lib_guard = LibraryGuard(module);

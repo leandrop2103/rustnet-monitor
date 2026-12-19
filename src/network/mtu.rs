@@ -6,7 +6,7 @@
 use std::mem::size_of;
 use std::net::Ipv4Addr;
 use std::time::Duration;
-use windows_sys::Win32::Foundation::{GetLastError, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     ICMP_ECHO_REPLY, IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho,
 };
@@ -37,8 +37,9 @@ pub fn probe_mtu_size(target: Ipv4Addr, total_packet_size: u16, timeout: Duratio
     let payload_len = (total_packet_size - 28) as usize;
     let send_data = vec![0x41u8; payload_len];
 
-    let reply_buf_len = (size_of::<ICMP_ECHO_REPLY>() + payload_len + 32) as u32;
-    let mut reply_buf = vec![0u8; reply_buf_len as usize];
+    let min_reply_len = size_of::<ICMP_ECHO_REPLY>() + payload_len + 32;
+    let mut reply_buf = vec![0u64; min_reply_len.div_ceil(size_of::<u64>())];
+    let reply_buf_len = (reply_buf.len() * size_of::<u64>()) as u32;
 
     // Flags: 0x02 = IP_FLAG_DF (Don't Fragment)
     let mut options = IpOptionInformation {
@@ -69,11 +70,10 @@ pub fn probe_mtu_size(target: Ipv4Addr, total_packet_size: u16, timeout: Duratio
     unsafe { IcmpCloseHandle(handle) };
 
     if replies == 0 {
-        let _ = unsafe { GetLastError() };
         return false;
     }
 
-    let reply = unsafe { &*(reply_buf.as_ptr() as *const ICMP_ECHO_REPLY) };
+    let reply = unsafe { std::ptr::read_unaligned(reply_buf.as_ptr() as *const ICMP_ECHO_REPLY) };
     reply.Status == 0
 }
 
